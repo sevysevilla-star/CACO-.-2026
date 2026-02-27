@@ -1,0 +1,467 @@
+﻿<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>CACO + Pulso (Polar Verity Sense)</title>
+  <style>
+    body { font-family: system-ui, Arial; margin: 16px; line-height: 1.35; }
+    .card { border: 1px solid #ddd; border-radius: 12px; padding: 12px; margin: 10px 0; }
+    button { padding: 10px 12px; border-radius: 10px; border: 1px solid #ccc; background: #fff; }
+    button:disabled { opacity: .5; }
+    input { padding: 8px; border-radius: 10px; border: 1px solid #ccc; width: 92px; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .big { font-size: 38px; font-weight: 700; }
+    .muted { color: #666; }
+    .pill { display:inline-block; padding: 4px 10px; border:1px solid #ddd; border-radius: 999px; }
+    .ok { color: #0a7; font-weight: 700; }
+    .warn { color: #b60; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <h2>CACO + Pulso (Polar Verity Sense)</h2>
+
+
+  <div class="card">
+    <div class="row">
+      <button id="btnConnect">1) Conectar pulsómetro</button>
+      <span class="pill">FC: <b id="hr">--</b> bpm</span>
+      <span class="pill">Batería: <b id="bat">--</b>%</span>
+      <span class="pill">Pantalla activa: <b id="wl">--</b></span>
+    </div>
+    <div class="muted" id="status">Sin conectar.</div>
+  </div>
+
+
+  <div class="card">
+    <div class="row">
+      <label>Andar (min): <input id="walkMin" type="number" min="0" step="0.5" value="2"></label>
+      <label>Correr (min): <input id="runMin" type="number" min="0" step="0.5" value="1"></label>
+      <label>Rondas: <input id="rounds" type="number" min="1" step="1" value="10"></label>
+    </div>
+
+
+    <div class="row" style="margin-top:10px;">
+      <label><input id="voice" type="checkbox" checked> Voz</label>
+      <label><input id="vibe" type="checkbox" checked> Vibración</label>
+      <label><input id="notify" type="checkbox" checked> Notificación (para el reloj)</label>
+    </div>
+
+
+    <div class="row" style="margin-top:10px;">
+      <button id="btnStart">2) Empezar</button>
+      <button id="btnPause" disabled>Pausar</button>
+      <button id="btnStop" disabled>Parar</button>
+      <button id="btnApply" disabled>Aplicar cambios</button>
+      <button id="btnNext" disabled>Siguiente fase</button>
+    </div>
+
+
+    <div class="muted" style="margin-top:10px;">
+      Consejo: mantené esta pestaña abierta. La app intentará mantener la pantalla despierta.
+    </div>
+  </div>
+
+
+  <div class="card">
+    <div class="muted">Fase actual</div>
+    <div class="big" id="phase">--</div>
+    <div class="muted">Tiempo restante</div>
+    <div class="big" id="tleft">00:00</div>
+    <div class="muted">Ronda</div>
+    <div class="big" id="rleft">--</div>
+  </div>
+
+
+<script>
+(() => {
+  // BLE UUIDs estándar
+  const HR_SERVICE = 0x180D;
+  const HR_MEASUREMENT = 0x2A37;
+  const BAT_SERVICE = 0x180F;
+  const BAT_LEVEL = 0x2A19;
+
+
+  const el = (id) => document.getElementById(id);
+
+
+  const btnConnect = el("btnConnect");
+  const status = el("status");
+  const hrEl = el("hr");
+  const batEl = el("bat");
+  const wlEl = el("wl");
+
+
+  const walkMinEl = el("walkMin");
+  const runMinEl  = el("runMin");
+  const roundsEl  = el("rounds");
+
+
+  const voiceEl  = el("voice");
+  const vibeEl   = el("vibe");
+  const notifyEl = el("notify");
+
+
+  const btnStart = el("btnStart");
+  const btnPause = el("btnPause");
+  const btnStop  = el("btnStop");
+  const btnApply = el("btnApply");
+  const btnNext  = el("btnNext");
+
+
+  const phaseEl = el("phase");
+  const tleftEl = el("tleft");
+  const rleftEl = el("rleft");
+
+
+  let device, server, hrChar, batChar;
+  let timer = null;
+  let paused = false;
+
+
+  // Wake Lock (para que no se apague la pantalla)
+  let wakeLock = null;
+
+
+  // Sesión
+  let phases = [];
+  let currentIndex = 0;
+  let remaining = 0; // segundos
+  let round = 1;
+  let roundsTotal = 1;
+
+
+  function fmt(sec) {
+    const m = String(Math.floor(sec / 60)).padStart(2, "0");
+    const s = String(sec % 60).padStart(2, "0");
+    return `${m}:${s}`;
+  }
+
+
+  function speak(text) {
+    if (!voiceEl.checked) return;
+    try {
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = "es-ES";
+      speechSynthesis.cancel();
+      speechSynthesis.speak(u);
+    } catch {}
+  }
+
+
+  async function ensureNotificationPermission() {
+    if (!notifyEl.checked) return;
+    if (!("Notification" in window)) return;
+    if (Notification.permission === "default") {
+      await Notification.requestPermission();
+    }
+  }
+
+
+  async function notify(title, body) {
+    if (!notifyEl.checked) return;
+    if (!("Notification" in window)) return;
+    if (Notification.permission !== "granted") return;
+    try {
+      new Notification(title, { body, requireInteraction: true });
+    } catch {}
+  }
+
+
+  function vibrate(pattern) {
+    if (!vibeEl.checked) return;
+    if (navigator.vibrate) navigator.vibrate(pattern);
+  }
+
+
+  function updateUI() {
+    phaseEl.textContent = phases[currentIndex]?.name ?? "--";
+    tleftEl.textContent = fmt(remaining);
+    rleftEl.textContent = `${round}/${roundsTotal}`;
+  }
+
+
+  function buildPhasesFromInputs() {
+    const walkSec = Math.round(parseFloat(walkMinEl.value || "0") * 60);
+    const runSec  = Math.round(parseFloat(runMinEl.value  || "0") * 60);
+    roundsTotal   = Math.max(1, parseInt(roundsEl.value || "1", 10));
+
+
+    const next = [];
+    if (walkSec > 0) next.push({ name: "ANDAR",  sec: walkSec });
+    if (runSec  > 0) next.push({ name: "CORRER", sec: runSec });
+
+
+    if (next.length === 0) next.push({ name: "ANDAR", sec: 60 }); // fallback
+    return next;
+  }
+
+
+  async function requestWakeLock() {
+    // Screen Wake Lock API (si el navegador lo permite)
+    try {
+      if ("wakeLock" in navigator) {
+        wakeLock = await navigator.wakeLock.request("screen");
+        wlEl.textContent = "Sí";
+        wlEl.className = "ok";
+      } else {
+        wlEl.textContent = "No";
+        wlEl.className = "warn";
+      }
+    } catch {
+      wlEl.textContent = "No";
+      wlEl.className = "warn";
+    }
+  }
+
+
+  async function releaseWakeLock() {
+    try {
+      if (wakeLock) {
+        await wakeLock.release();
+        wakeLock = null;
+      }
+    } catch {}
+    wlEl.textContent = "--";
+    wlEl.className = "";
+  }
+
+
+  document.addEventListener("visibilitychange", async () => {
+    // Si volvés a la pestaña, reacquire wake lock si estábamos entrenando
+    if (document.visibilityState === "visible" && timer) {
+      await requestWakeLock();
+    }
+  });
+
+
+  async function announce(title, msg) {
+    // “profesional”: voz + vibración + notificación (para reloj)
+    speak(msg);
+    vibrate([200, 80, 200, 80, 400]);
+    await notify(title, msg);
+  }
+
+
+  async function countdownStart() {
+    speak("Preparado. Empezamos en tres.");
+    vibrate([120]);
+    await new Promise(r => setTimeout(r, 900));
+    speak("Dos.");
+    await new Promise(r => setTimeout(r, 900));
+    speak("Uno.");
+    await new Promise(r => setTimeout(r, 700));
+    speak("Ya.");
+    vibrate([250]);
+  }
+
+
+  async function onPhaseChange(reason="") {
+    updateUI();
+    const p = phases[currentIndex];
+    const base = `${p.name}. ${fmt(remaining)}. Ronda ${round} de ${roundsTotal}.`;
+    const msg = reason ? `${reason}. ${base}` : base;
+    await announce("CACO", msg);
+  }
+
+
+  function tick() {
+    if (paused) return;
+    remaining--;
+    if (remaining <= 0) {
+      advancePhase(true);
+      return;
+    }
+    updateUI();
+  }
+
+
+  function advancePhase(fromTimer=false) {
+    currentIndex++;
+    if (currentIndex >= phases.length) {
+      currentIndex = 0;
+      round++;
+      if (round > roundsTotal) {
+        stopSession(true);
+        return;
+      }
+    }
+    remaining = phases[currentIndex].sec;
+    onPhaseChange(fromTimer ? "Cambio de fase" : "Siguiente fase");
+  }
+
+
+  async function startSession() {
+    phases = buildPhasesFromInputs();
+    currentIndex = 0;
+    round = 1;
+    remaining = phases[0].sec;
+    paused = false;
+
+
+    await ensureNotificationPermission();
+    await requestWakeLock();
+
+
+    btnStart.disabled = true;
+    btnPause.disabled = false;
+    btnStop.disabled  = false;
+    btnApply.disabled = false;
+    btnNext.disabled  = false;
+
+
+    speak("Inicio de entrenamiento.");
+    await countdownStart();
+    await onPhaseChange("Comenzamos");
+
+
+    timer = setInterval(tick, 1000);
+  }
+
+
+  async function stopSession(finished=false) {
+    if (timer) clearInterval(timer);
+    timer = null;
+    paused = false;
+
+
+    btnStart.disabled = false;
+    btnPause.disabled = true;
+    btnStop.disabled  = true;
+    btnApply.disabled = true;
+    btnNext.disabled  = true;
+
+
+    await releaseWakeLock();
+
+
+    phaseEl.textContent = finished ? "FIN" : "--";
+    tleftEl.textContent = "00:00";
+    rleftEl.textContent = "--";
+
+
+    if (finished) {
+      speak("Entrenamiento terminado. Buen trabajo.");
+      vibrate([300, 120, 300, 120, 300]);
+      await notify("CACO", "Entrenamiento terminado.");
+    } else {
+      speak("Entrenamiento detenido.");
+      vibrate([200, 100, 200]);
+      await notify("CACO", "Entrenamiento detenido.");
+    }
+  }
+
+
+  function togglePause() {
+    paused = !paused;
+    btnPause.textContent = paused ? "Reanudar" : "Pausar";
+    if (paused) {
+      speak("Pausa.");
+      vibrate([120, 60, 120]);
+      notify("CACO", "Pausa.");
+    } else {
+      speak("Reanudamos.");
+      vibrate([200]);
+      notify("CACO", "Reanudamos.");
+    }
+  }
+
+
+  async function applyChanges() {
+    // Aplica nuevos tiempos y rondas “desde la próxima fase”
+    const newPhases = buildPhasesFromInputs();
+    phases = newPhases;
+
+
+    // Si el índice actual se sale, lo ajustamos a 0
+    if (currentIndex >= phases.length) currentIndex = 0;
+
+
+    roundsTotal = Math.max(1, parseInt(roundsEl.value || "1", 10));
+    if (round > roundsTotal) round = roundsTotal;
+
+
+    updateUI();
+    speak("Cambios aplicados. Se usarán a partir de la próxima fase.");
+    vibrate([120, 60, 120, 60, 120]);
+    await notify("CACO", "Cambios aplicados (desde la próxima fase).");
+  }
+
+
+  function parseHeartRate(dataView) {
+    const flags = dataView.getUint8(0);
+    const hr16 = flags & 0x01;
+    return hr16 ? dataView.getUint16(1, true) : dataView.getUint8(1);
+  }
+
+
+  async function connect() {
+    if (!navigator.bluetooth) {
+      alert("Este navegador no soporta Web Bluetooth. Usá Chrome en Android.");
+      return;
+    }
+
+
+    status.textContent = "Buscando pulsómetro...";
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [HR_SERVICE] }],
+      optionalServices: [BAT_SERVICE]
+    });
+
+
+    device.addEventListener("gattserverdisconnected", () => {
+      status.textContent = "Desconectado.";
+      speak("Pulsómetro desconectado.");
+    });
+
+
+    status.textContent = "Conectando...";
+    server = await device.gatt.connect();
+
+
+    // HR
+    const hrSvc = await server.getPrimaryService(HR_SERVICE);
+    hrChar = await hrSvc.getCharacteristic(HR_MEASUREMENT);
+    await hrChar.startNotifications();
+    hrChar.addEventListener("characteristicvaluechanged", (e) => {
+      const v = e.target.value;
+      const hr = parseHeartRate(v);
+      hrEl.textContent = hr;
+    });
+
+
+    // Battery (si el sensor la expone)
+    try {
+      const batSvc = await server.getPrimaryService(BAT_SERVICE);
+      batChar = await batSvc.getCharacteristic(BAT_LEVEL);
+      const v = await batChar.readValue();
+      batEl.textContent = v.getUint8(0);
+    } catch {
+      batEl.textContent = "--";
+    }
+
+
+    status.textContent = `Conectado a: ${device.name || "sensor"}`;
+    speak("Pulsómetro conectado.");
+    vibrate([200]);
+  }
+
+
+  btnConnect.addEventListener("click", () => connect().catch(err => {
+    console.error(err);
+    status.textContent = "Error al conectar: " + (err?.message || err);
+    speak("Error al conectar el pulsómetro.");
+  }));
+
+
+  btnStart.addEventListener("click", () => startSession().catch(console.error));
+  btnPause.addEventListener("click", () => togglePause());
+  btnStop.addEventListener("click", () => stopSession(false));
+  btnApply.addEventListener("click", () => applyChanges().catch(console.error));
+  btnNext.addEventListener("click", () => advancePhase(false));
+
+
+})();
+</script>
+</body>
+</html>
